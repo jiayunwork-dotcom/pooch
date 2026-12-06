@@ -26,6 +26,15 @@ from .utils import (
     unique_file_name,
 )
 from .downloaders import DOIDownloader, choose_downloader, doi_to_repository
+from .origins import (
+    OriginPolicyError,
+    follow_origin_chain,
+    validate_origins,
+    load_origin_records,
+    save_origin_records,
+    record_is_reusable,
+    origin_string,
+)
 
 
 def retrieve(
@@ -263,6 +272,7 @@ def create(
     urls=None,
     retry_if_failed=0,
     allow_updates=True,
+    allowed_origins=None,
 ):
     """
     Create a :class:`~pooch.Pooch` with sensible defaults to fetch data files.
@@ -334,6 +344,30 @@ def create(
         will be checked for the true/false value. If ``False``, any mismatch
         with hashes in the registry will result in an error. Defaults to
         ``True``.
+    allowed_origins : list of str or None
+        When a list is given, enable the HTTPS-origin policy: every request
+        made by :meth:`Pooch.fetch` (GET) and
+        :meth:`Pooch.is_available` (HEAD), including every hop of a redirect
+        chain, must go to one of the listed origins. Each entry must be of the
+        form ``"https://host[:port]"`` with an ASCII DNS host name
+        (case-insensitive), a port between 1 and 65535 (omitted means 443),
+        and no path, credentials, query or fragment. An empty list enables
+        the policy with no allowed origins. Use
+        :meth:`Pooch.set_allowed_origins` to replace the whole list later
+        (without waiting for any in-flight request). If ``None`` (the
+        default), the policy is disabled and the instance behaves exactly as
+        before; such an instance cannot be enabled afterwards.
+
+        A cached file is reused only if its digest matches the registry, the
+        originally requested URL is the same as the current one, and every
+        origin traversed by the download is still on the list. When an origin
+        is removed, files whose download chain went through it are treated as
+        cache misses and re-downloaded, while files cached from the remaining
+        origins keep being reused.
+
+        When the policy is enabled, custom ``downloader`` and ``processor``
+        arguments to :meth:`Pooch.fetch` and a custom ``downloader`` argument
+        to :meth:`Pooch.is_available` are rejected with :class:`ValueError`.
 
     Returns
     -------
@@ -342,6 +376,51 @@ def create(
 
     Examples
     --------
+
+    Enable the origin policy when creating the Pooch. The two data mirrors
+    are both HTTPS origins (a non-default port is allowed):
+
+    >>> pup = create(
+    ...     path="myproject",
+    ...     base_url="https://mirror-a.example.com/data/{version}/",
+    ...     version="v0.1",
+    ...     registry={"data.txt": "9081wo2eb2gc0u..."},
+    ...     allowed_origins=[
+    ...         "https://mirror-a.example.com",
+    ...         "https://mirror-b.example.com:8443",
+    ...     ],
+    ... )
+    >>> pup.allowed_origins
+    ['https://mirror-a.example.com', 'https://mirror-b.example.com:8443']
+
+    Replace the whole list at any time (for example, after retiring mirror A);
+    the new list takes effect immediately for subsequent and in-flight
+    requests:
+
+    >>> pup.set_allowed_origins(["https://mirror-b.example.com:8443"])
+    >>> pup.allowed_origins
+    ['https://mirror-b.example.com:8443']
+
+    An empty list is valid and means that no origin is allowed:
+
+    >>> pup.set_allowed_origins([])
+    >>> pup.allowed_origins
+    []
+
+    Without ``allowed_origins`` (or with ``None``), the Pooch keeps the
+    original unrestricted behavior and the policy cannot be switched on later:
+
+    >>> pup = create(
+    ...     path="myproject",
+    ...     base_url="https://some.link.com/{version}/",
+    ...     version="v0.1",
+    ...     registry={"data.txt": "9081wo2eb2gc0u..."},
+    ... )
+    >>> try:
+    ...     pup.set_allowed_origins(["https://mirror-a.example.com"])
+    ... except ValueError:
+    ...     print("origin policy cannot be enabled after creation")
+    origin policy cannot be enabled after creation
 
     Create a :class:`~pooch.Pooch` for a release (v0.1):
 
@@ -432,6 +511,7 @@ def create(
         urls=urls,
         retry_if_failed=retry_if_failed,
         allow_updates=allow_updates,
+        allowed_origins=allowed_origins,
     )
     return pup
 
@@ -474,6 +554,16 @@ class Pooch:
         the registry are allowed to update from the remote URL. If ``False``,
         any mismatch with hashes in the registry will result in an error.
         Defaults to ``True``.
+    allowed_origins : list of str or None
+        When a list is given (including an empty list), enable the HTTPS
+        allowed-origins policy for this instance. Each entry must be
+        ``"https://host[:port]"`` with an ASCII DNS host name (case
+        insensitive), port 1-65535 (omitted means 443), and no path,
+        credentials, query or fragment. Use :meth:`set_allowed_origins` to
+        replace the list. When ``None`` (the default), the instance uses the
+        original unrestricted behavior and the policy cannot be enabled
+        afterwards. See :func:`pooch.create` for the full semantics and
+        examples.
 
     """
 
@@ -485,6 +575,7 @@ class Pooch:
         urls=None,
         retry_if_failed=0,
         allow_updates=True,
+        allowed_origins=None,
     ):
         self.path = path
         self.base_url = base_url
@@ -496,6 +587,103 @@ class Pooch:
         self.urls = dict(urls)
         self.retry_if_failed = retry_if_failed
         self.allow_updates = allow_updates
+        # The policy is enabled exactly when allowed_origins was supplied as
+        # a list (or tuple), including an empty one. None means "legacy
+        # behavior" and the instance can never opt in later.
+        self._allowed_origins_enabled = allowed_origins is not None
+        if self._allowed_origins_enabled:
+            items, keys = validate_origins(allowed_origins)
+            # Keep the validated entries as supplied (for inspection) and a
+            # normalized key tuple used for all origin comparisons.
+            self.allowed_origins = items
+            self._allowed_origin_keys = keys
+        else:
+            self.allowed_origins = None
+            self._allowed_origin_keys = ()
+
+    def set_allowed_origins(self, origins):
+        """
+        Replace the whole list of allowed HTTPS origins.
+
+        This only works on a :class:`~pooch.Pooch` that was created with the
+        ``allowed_origins`` argument (a list, possibly empty). Instances
+        created without it or with ``None`` keep the unrestricted behavior and
+        calling this method raises :class:`ValueError`; the policy can never
+        be enabled on them afterwards.
+
+        The new list is validated before anything is changed: if *origins* is
+        invalid, :class:`ValueError` is raised and the previous list remains
+        in effect. The replacement takes effect immediately; requests already
+        in flight re-check the chain they produce against the list current
+        when they finish.
+
+        Parameters
+        ----------
+        origins : list of str
+            The complete new list of origins. Each item must be
+            ``"https://host[:port]"`` with an ASCII DNS host name (case
+            insensitive), a port between 1 and 65535 (omitted means 443) and
+            no path, credentials, query or fragment. An empty list is valid
+            and denies every origin.
+
+        Examples
+        --------
+
+        Create a Pooch pinned to two HTTPS mirrors and later retire one of
+        them by replacing the whole list:
+
+        >>> pup = Pooch(
+        ...     path="myproject",
+        ...     base_url="https://mirror-a.example.com/data/",
+        ...     registry={"data.txt": "9081wo2eb2gc0u..."},
+        ...     allowed_origins=["https://mirror-a.example.com",
+        ...                      "https://mirror-b.example.com:8443"],
+        ... )
+        >>> pup.set_allowed_origins(["https://mirror-b.example.com:8443"])
+        >>> pup.allowed_origins
+        ['https://mirror-b.example.com:8443']
+
+        A Pooch created without the policy cannot be enabled later:
+
+        >>> legacy = Pooch(
+        ...     path="myproject",
+        ...     base_url="https://some.link.com/data/",
+        ...     registry={"data.txt": "9081wo2eb2gc0u..."},
+        ... )
+        >>> try:
+        ...     legacy.set_allowed_origins(["https://mirror-a.example.com"])
+        ... except ValueError:
+        ...     print("set_allowed_origins is not available")
+        set_allowed_origins is not available
+
+        """
+        if not self._allowed_origins_enabled:
+            raise ValueError(
+                "This Pooch was created without allowed_origins (or with "
+                "allowed_origins=None), so the origin policy is disabled and "
+                "cannot be enabled afterwards. Create the Pooch with an "
+                "allowed_origins list to use this method."
+            )
+        # Validate first so that an invalid replacement leaves the current
+        # list untouched.
+        items, keys = validate_origins(origins)
+        self.allowed_origins = items
+        self._allowed_origin_keys = keys
+
+    def _assert_origins_still_allowed(self, chain_keys):
+        """
+        Re-check every origin of a completed request chain against the list
+        currently in effect. Raises :class:`OriginPolicyError` (a
+        :class:`ValueError`) if any origin has since been removed.
+        """
+        current_keys = self._allowed_origin_keys
+        for key in chain_keys:
+            if key not in current_keys:
+                raise OriginPolicyError(
+                    f"The origin '{origin_string(key)}' traversed by the "
+                    "request chain is no longer on the current "
+                    "allowed-origins list; refusing to deliver the result."
+                )
 
     @property
     def abspath(self):
@@ -560,6 +748,24 @@ class Pooch:
         """
         self._assert_file_in_registry(fname)
 
+        if self._allowed_origins_enabled:
+            # The origin policy owns the whole request chain (manual redirect
+            # following and per-hop checks), so custom downloaders and
+            # processors cannot be used on a pinned instance.
+            if processor is not None:
+                raise ValueError(
+                    "fetch() with allowed_origins enabled does not accept a "
+                    "custom processor; unset 'processor' to fetch the raw "
+                    "file through the allowed HTTPS origins."
+                )
+            if downloader is not None:
+                raise ValueError(
+                    "fetch() with allowed_origins enabled does not accept a "
+                    "custom downloader; the built-in origin-aware GET is used "
+                    "instead."
+                )
+            return self._fetch_with_allowed_origins(fname, progressbar=progressbar)
+
         if (
             processor is not None
             and getattr(processor, "verified_members", None) is not None
@@ -612,6 +818,139 @@ class Pooch:
             return processor(str(full_path), action, self)
 
         return str(full_path)
+
+    def _fetch_with_allowed_origins(self, fname, progressbar=False):
+        """
+        Fetch *fname* under the enabled allowed-origins policy.
+
+        Cache reuse requires all of: the file passes the registry digest
+        check, the requested URL equals the one recorded at download time, and
+        every origin traversed by that download is still allowed. Otherwise
+        the file is re-downloaded through the origin-checked GET chain and
+        verified with the original hash rules.
+        """
+        url = self.get_url(fname)
+        full_path = self.abspath / fname
+        known_hash = self.registry[fname]
+
+        records = load_origin_records(self.abspath)
+        record = records.get(fname)
+        action, verb = download_action(full_path, known_hash)
+
+        if action == "fetch" and record_is_reusable(
+            record, url, self._allowed_origin_keys
+        ):
+            # Cache hit: no network request of any kind.
+            return str(full_path)
+
+        if action == "update" and not self.allow_updates:
+            raise ValueError(
+                f"{fname} needs to update {full_path} but updates are disallowed."
+            )
+
+        # The digest is valid but the URL/provenance no longer qualifies (or
+        # the file is missing/outdated): download a fresh copy.
+        if action == "fetch":
+            verb = "Downloading"
+
+        # We need to write data, so create the local data directory if it
+        # doesn't already exist.
+        make_local_storage(str(self.abspath))
+
+        get_logger().info(
+            "%s file '%s' from '%s' to '%s'.",
+            verb,
+            fname,
+            url,
+            str(self.abspath),
+        )
+
+        chain_keys = self._download_with_allowed_origins(
+            url, full_path, known_hash, progressbar=progressbar
+        )
+
+        # Record the provenance of the successful chain. Re-read the metadata
+        # first so that records written by other fetches/processes are kept.
+        records = load_origin_records(self.abspath)
+        records[fname] = {
+            "url": url,
+            "origins": [origin_string(key) for key in chain_keys],
+        }
+        save_origin_records(self.abspath, records)
+
+        return str(full_path)
+
+    def _download_with_allowed_origins(
+        self, url, full_path, known_hash, progressbar=False
+    ):
+        """
+        Download *url* to *full_path* through the origin-checked GET chain.
+
+        The body is streamed to a temporary file and digest-verified before
+        the result replaces the cached file, mirroring
+        :func:`stream_download`. Retries (``retry_if_failed``) apply to
+        connection and hash failures only; origin-policy violations propagate
+        immediately and are never retried. Before the file is moved into place
+        the whole traversed chain is re-checked against the list currently in
+        effect, so a list change during the request prevents delivery and
+        leaves any existing cache file untouched.
+
+        Returns the ordered list of canonical origin keys traversed.
+        """
+        # Lazy import requests exceptions to match stream_download.
+        import requests.exceptions  # pylint: disable=C0415
+
+        # Ensure the parent directory exists in case the file is in a
+        # subdirectory.
+        if not full_path.parent.exists():
+            os.makedirs(str(full_path.parent))
+
+        download_attempts = 1 + self.retry_if_failed
+        max_wait = 10
+        chain_keys = None
+        for i in range(download_attempts):
+            try:
+                # Stream the file to a temporary so that we can safely check
+                # its hash and re-validate origins before overwriting.
+                with temporary_file(path=str(full_path.parent)) as tmp:
+                    response, chain = follow_origin_chain(
+                        "GET",
+                        url,
+                        lambda: self._allowed_origin_keys,
+                        stream=True,
+                    )
+                    try:
+                        response.raise_for_status()
+                        _stream_origin_response(response, tmp, progressbar=progressbar)
+                    finally:
+                        response.close()
+
+                    hash_matches(
+                        tmp, known_hash, strict=True, source=str(full_path.name)
+                    )
+                    # Final check with the list in effect right now. Any origin
+                    # removed while the request was in flight aborts delivery.
+                    self._assert_origins_still_allowed(chain)
+                    shutil.move(tmp, str(full_path))
+                chain_keys = chain
+                break
+            except OriginPolicyError:
+                # Policy violations are definitive for this request and must
+                # not trigger the hash/connection retry loop.
+                raise
+            except (ValueError, requests.exceptions.RequestException):
+                if i == download_attempts - 1:
+                    raise
+                retries_left = download_attempts - (i + 1)
+                get_logger().info(
+                    "Failed to download '%s'. "
+                    "Will attempt the download again %d more time%s.",
+                    str(full_path.name),
+                    retries_left,
+                    "s" if retries_left > 1 else "",
+                )
+                time.sleep(min(i + 1, max_wait))
+        return chain_keys
 
     def _assert_file_in_registry(self, fname):
         """
@@ -740,6 +1079,16 @@ class Pooch:
 
         """
         self._assert_file_in_registry(fname)
+
+        if self._allowed_origins_enabled:
+            if downloader is not None:
+                raise ValueError(
+                    "is_available() with allowed_origins enabled does not "
+                    "accept a custom downloader; the built-in origin-aware "
+                    "HEAD check is used instead."
+                )
+            return self._is_available_with_allowed_origins(self.get_url(fname))
+
         url = self.get_url(fname)
         if downloader is None:
             downloader = choose_downloader(url)
@@ -751,6 +1100,32 @@ class Pooch:
             )
             raise NotImplementedError(error_msg) from error
         return available
+
+    def _is_available_with_allowed_origins(self, url):
+        """
+        Check availability with an origin-policy-checked HEAD chain.
+
+        Uses HEAD (never reads the response body), follows at most five
+        redirects with a per-hop origin check, and returns ``True`` only when
+        the final status is 200. Before returning, the complete chain is
+        re-checked against the list currently in effect; a revoked origin
+        raises :class:`ValueError` instead of returning a result.
+        """
+        response, chain = follow_origin_chain(
+            "HEAD",
+            url,
+            lambda: self._allowed_origin_keys,
+            stream=False,
+        )
+        try:
+            final_status = response.status_code
+        finally:
+            response.close()
+
+        # Re-check every origin actually traversed with the current list.
+        self._assert_origins_still_allowed(chain)
+
+        return final_status == 200
 
 
 def download_action(path, known_hash):
@@ -789,6 +1164,69 @@ def download_action(path, known_hash):
         action = "fetch"
         verb = "Fetching"
     return action, verb
+
+
+def _stream_origin_response(response, output_file, progressbar=False, chunk_size=1024):
+    """
+    Write a streaming origin-checked GET *response* to *output_file*.
+
+    Mirrors the chunked writing and optional progress bar of
+    :class:`pooch.HTTPDownloader`. *output_file* may be a path or a file-like
+    object with a ``write`` method.
+    """
+    import sys  # pylint: disable=C0415
+
+    from .downloaders import tqdm  # pylint: disable=C0415
+
+    ispath = not hasattr(output_file, "write")
+    if ispath:
+        # pylint: disable=consider-using-with
+        output = open(output_file, "w+b")
+        # pylint: enable=consider-using-with
+    else:
+        output = output_file
+    progress = None
+    try:
+        content = response.iter_content(chunk_size=chunk_size)
+        total = (
+            int(response.headers.get("content-length", 0))
+            if hasattr(response, "headers")
+            else 0
+        )
+        if progressbar is True:
+            if tqdm is None:
+                raise ValueError("Missing package 'tqdm' required for progress bars.")
+            # Use ascii characters on Windows because there isn't always full
+            # unicode support (see HTTPDownloader).
+            use_ascii = bool(sys.platform == "win32")
+            progress = tqdm(
+                total=total,
+                ncols=79,
+                ascii=use_ascii,
+                unit="B",
+                unit_scale=True,
+                leave=True,
+            )
+        elif progressbar:
+            progress = progressbar
+            progress.total = total
+        for chunk in content:
+            if chunk:
+                output.write(chunk)
+                output.flush()
+                if progress is not None:
+                    # Use the chunk size here because chunk may be larger if
+                    # the data are decompressed by requests after reading.
+                    progress.update(chunk_size)
+        if progress is not None:
+            # Make sure the progress bar gets filled even if the actual number
+            # of chunks is smaller than expected.
+            progress.reset()
+            progress.update(total)
+            progress.close()
+    finally:
+        if ispath:
+            output.close()
 
 
 def stream_download(url, fname, known_hash, downloader, pooch=None, retry_if_failed=0):

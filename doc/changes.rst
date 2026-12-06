@@ -8,6 +8,17 @@ Version 1.9.0 (development)
 
 New features:
 
+* Add the ``allowed_origins`` parameter to :func:`pooch.create` and
+  :class:`pooch.Pooch`, together with :meth:`pooch.Pooch.set_allowed_origins`,
+  to pin data mirrors to an explicit list of ``https://host[:port]`` origins.
+  When enabled, ``fetch`` (GET) and ``is_available`` (HEAD) follow redirects
+  manually with a per-hop origin check (at most five redirects), re-check the
+  complete traversed chain against the current list before delivering a
+  result, and reuse the cache only when the digest, requested URL and all
+  recorded origins still match. Files downloaded through a removed origin are
+  re-downloaded while caches from the remaining origins are reused. Instances
+  created without ``allowed_origins`` (or with ``None``) keep the previous
+  behavior and cannot enable the policy later.
 * Add the ``verified_members`` parameter to :class:`pooch.Unzip` and
   :class:`pooch.Untar`. It accepts a manifest of exact archive member paths
   mapped to expected SHA-256 digests and makes repeated fetches re-verify the

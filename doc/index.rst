@@ -131,6 +131,7 @@ Are you a **scientist** or researcher? Pooch can help you too!
     downloaders.rst
     processors.rst
     authentication.rst
+    allowed-origins.rst
     progressbars.rst
     unpacking.rst
     decompressing.rst
