@@ -10,6 +10,7 @@ The main Pooch class and a factory function for it.
 import os
 import time
 import contextlib
+import threading
 from pathlib import Path
 import shlex
 import shutil
@@ -496,6 +497,16 @@ class Pooch:
         self.urls = dict(urls)
         self.retry_if_failed = retry_if_failed
         self.allow_updates = allow_updates
+        # Serializes the atomic commit of registry imports. It is never held
+        # while a registry file is being read/parsed or while a download is
+        # running, so a slow file object or a blocking downloader cannot stop
+        # concurrent imports, registry reads or other fetches.
+        self._registry_lock = threading.RLock()
+        # Monotonic per-entry revision of the stored digest string. It is
+        # bumped only when a committed import actually changes the digest of
+        # an entry, which lets an in-flight fetch detect that its entry was
+        # superseded -- including a change away and back to the same digest.
+        self._digest_revisions = {}
 
     @property
     def abspath(self):
@@ -573,9 +584,16 @@ class Pooch:
                 self, fname, downloader=downloader, progressbar=progressbar
             )
 
+        # Freeze the registry entry as it is effective when this fetch
+        # starts. The URL and digest captured here are used for the cache
+        # check, the download and every retry, even if a successful registry
+        # import commits a new version of the same entry while the download
+        # callback is still running.
         url = self.get_url(fname)
-        full_path = self.abspath / fname
         known_hash = self.registry[fname]
+        start_digest_revision = self._digest_revision_for(fname)
+
+        full_path = self.abspath / fname
         action, verb = download_action(full_path, known_hash)
 
         if action == "update" and not self.allow_updates:
@@ -599,6 +617,19 @@ class Pooch:
             if downloader is None:
                 downloader = choose_downloader(url, progressbar=progressbar)
 
+            # A plain fetch only publishes the downloaded file if the digest
+            # it was verified against is still the one stored for the entry.
+            # The check runs immediately before the temporary file is moved
+            # into the cache. Processor fetches keep their existing
+            # processor/cache conventions and are not guarded.
+            before_move = None
+            if processor is None:
+
+                def _check_digest_current():
+                    self._assert_digest_revision_current(fname, start_digest_revision)
+
+                before_move = _check_digest_current
+
             stream_download(
                 url,
                 full_path,
@@ -606,12 +637,85 @@ class Pooch:
                 downloader,
                 pooch=self,
                 retry_if_failed=self.retry_if_failed,
+                before_move=before_move,
             )
 
         if processor is not None:
             return processor(str(full_path), action, self)
 
+        # A cache hit was confirmed against the digest captured at the start
+        # of this call. If a successful import changed that digest after the
+        # fetch started (even if it changed it back to the same string), do
+        # not return the cached path.
+        if action == "fetch":
+            self._assert_digest_revision_current(fname, start_digest_revision)
+
         return str(full_path)
+
+    def _digest_revision_for(self, fname):
+        """
+        Get the current digest revision of a registry entry.
+
+        The revision is a monotonic counter that increments whenever a
+        committed registry import changes the stored digest string of
+        *fname*. Entries created through the constructor start at revision 0
+        until their first import-driven digest change.
+        """
+        with self._registry_lock:
+            return self._digest_revisions.get(fname, 0)
+
+    def _assert_digest_revision_current(self, fname, start_revision):
+        """
+        Raise :class:`RuntimeError` if an import changed *fname*'s digest.
+
+        The comparison is against the per-entry revision captured when the
+        fetch started, not against the current digest string: an import that
+        changed the digest away and then back to the original value still
+        bumps the revision and invalidates the in-flight fetch. A URL-only
+        change, a change to other entries, re-importing the same digest or a
+        failed import never bumps the revision and therefore do not trigger
+        this error.
+        """
+        with self._registry_lock:
+            current_revision = self._digest_revisions.get(fname, 0)
+            current_hash = self.registry.get(fname)
+        if current_revision != start_revision:
+            raise RuntimeError(
+                f"Registry digest for file '{fname}' changed after this fetch "
+                f"started (digest revision {start_revision} -> "
+                f"{current_revision}; current stored digest: {current_hash}). "
+                "This fetch used the URL and digest that were effective when "
+                "it began, so the downloaded content was verified against a "
+                "digest the registry has since replaced. Refusing to write the "
+                "cache file or return its path. Call fetch again to use the "
+                "updated registry entry."
+            )
+
+    def _commit_registry_import(self, entries, urls):
+        """
+        Commit a fully parsed registry import as one atomic batch.
+
+        Merge the imported *entries* (file name to checksum string) and *urls*
+        (file name to custom download URL) onto the registry and URL maps
+        that are currently effective. Entries not mentioned by the import are
+        preserved, and a same-named entry without a new URL keeps its existing
+        custom URL. The whole new state is published with a single attribute
+        swap while holding the commit lock, so overlapping imports each merge
+        onto the registry that was effective when they commit and readers
+        never observe a partially applied batch.
+        """
+        with self._registry_lock:
+            new_registry = dict(self.registry)
+            new_urls = dict(self.urls)
+            new_revisions = dict(self._digest_revisions)
+            for file_name, checksum in entries.items():
+                if new_registry.get(file_name) != checksum:
+                    new_revisions[file_name] = new_revisions.get(file_name, 0) + 1
+                new_registry[file_name] = checksum
+            new_urls.update(urls)
+            self.registry = new_registry
+            self.urls = new_urls
+            self._digest_revisions = new_revisions
 
     def _assert_file_in_registry(self, fname):
         """
@@ -648,6 +752,15 @@ class Pooch:
         files can be specified as a third element on the line. Line comments
         can be added and must be prepended with ``#``.
 
+        The whole file is read and parsed before anything is added to the
+        registry: entries are merged into the currently effective registry in
+        a single atomic commit once the import succeeds. Entries not present
+        in the file are kept, and a repeated file name without a third URL
+        element keeps its existing custom URL. If reading or parsing the file
+        fails (including a file object whose iteration stops or raises
+        halfway), the original exception propagates and none of the import's
+        entries become visible.
+
         Parameters
         ----------
         fname : str | fileobj
@@ -655,36 +768,23 @@ class Pooch:
 
         """
         with contextlib.ExitStack() as stack:
-            if hasattr(fname, "read"):
-                # It's a file object
+            if hasattr(fname, "read") or not isinstance(
+                fname, (str, bytes, os.PathLike)
+            ):
+                # It's a file object (or another iterable registry source,
+                # such as a custom iterator that may stall or raise halfway
+                # through iteration).
                 fin = fname
             else:
                 # It's a file path
                 fin = stack.enter_context(open(fname, encoding="utf-8"))
 
-            for linenum, line in enumerate(fin):
-                if isinstance(line, bytes):
-                    line = line.decode("utf-8")
+            entries, urls = parse_registry_file(fin, fname)
 
-                line = line.strip()
-                # skip line comments
-                if line.startswith("#"):
-                    continue
-
-                elements = shlex.split(line)
-                if not len(elements) in [0, 2, 3]:
-                    raise OSError(
-                        f"Invalid entry in Pooch registry file '{fname}': "
-                        f"expected 2 or 3 elements in line {linenum + 1} but got "
-                        f"{len(elements)}. Offending entry: '{line}'"
-                    )
-                if elements:
-                    file_name = elements[0]
-                    file_checksum = elements[1]
-                    if len(elements) == 3:
-                        file_url = elements[2]
-                        self.urls[file_name] = file_url
-                    self.registry[file_name] = file_checksum.lower()
+        # Commit only after the complete file was parsed successfully. The
+        # merge happens against the registry effective at commit time, so an
+        # import that finished while this file was being read is preserved.
+        self._commit_registry_import(entries, urls)
 
     def load_registry_from_doi(self):
         """
@@ -694,6 +794,11 @@ class Pooch:
         along with their hashes. It will make a request to the data repository
         API to retrieve this information. No file is downloaded during this
         process.
+
+        The retrieved entries are collected privately and merged into the
+        registry in a single atomic commit once the repository reports all
+        files. If the API request, response parsing or population fails, the
+        original exception propagates and the registry is left unchanged.
 
         .. important::
 
@@ -713,8 +818,13 @@ class Pooch:
         doi = self.base_url.replace("doi:", "")
         repository = doi_to_repository(doi)
 
-        # Call registry population for this repository
-        return repository.populate_registry(self)
+        # Collect the repository entries in a private buffer instead of
+        # mutating the live registry while the API response is iterated.
+        buffer = RegistryImportBuffer()
+        repository.populate_registry(buffer)
+
+        # Apply the whole import as one atomic batch on success.
+        self._commit_registry_import(buffer.registry, buffer.urls)
 
     def is_available(self, fname, downloader=None):
         """
@@ -791,7 +901,9 @@ def download_action(path, known_hash):
     return action, verb
 
 
-def stream_download(url, fname, known_hash, downloader, pooch=None, retry_if_failed=0):
+def stream_download(
+    url, fname, known_hash, downloader, pooch=None, retry_if_failed=0, before_move=None
+):
     """
     Stream the file and check that its hash matches the known one.
 
@@ -802,6 +914,16 @@ def stream_download(url, fname, known_hash, downloader, pooch=None, retry_if_fai
     If the download fails for either a bad connection or a hash mismatch, we
     will retry the download the specified number of times in case the failure
     was due to a network error.
+
+    Parameters
+    ----------
+    before_move : callable or None
+        If not None, called after the downloaded temporary file has passed
+        hash verification and immediately before it is moved into place. If
+        the callable raises, the move is skipped, the temporary file is
+        cleaned up and the exception propagates (it is not retried). Used by
+        :meth:`Pooch.fetch` to detect a registry digest change that happened
+        while the fetch was in progress.
     """
     # Lazy import requests to speed up import time
     import requests.exceptions  # pylint: disable=C0415
@@ -819,6 +941,8 @@ def stream_download(url, fname, known_hash, downloader, pooch=None, retry_if_fai
             with temporary_file(path=str(fname.parent)) as tmp:
                 downloader(url, tmp, pooch)
                 hash_matches(tmp, known_hash, strict=True, source=str(fname.name))
+                if before_move is not None:
+                    before_move()
                 shutil.move(tmp, str(fname))
             break
         except (ValueError, requests.exceptions.RequestException):
@@ -833,3 +957,77 @@ def stream_download(url, fname, known_hash, downloader, pooch=None, retry_if_fai
                 "s" if retries_left > 1 else "",
             )
             time.sleep(min(i + 1, max_wait))
+
+
+class RegistryImportBuffer:
+    """
+    Private registry target for repository ``populate_registry`` methods.
+
+    Data repository classes populate a Pooch registry by assigning
+    ``pooch.registry[file_name] = checksum`` (and, optionally,
+    ``pooch.urls[file_name] = download_url``). Passing a buffer with plain
+    ``registry``/``urls`` dictionaries collects those assignments without
+    touching the live Pooch state; the entries are committed atomically once
+    population finishes successfully.
+    """
+
+    def __init__(self):
+        self.registry = {}
+        self.urls = {}
+
+
+def parse_registry_file(fin, source):
+    """
+    Parse an open Pooch registry file into entry and URL dictionaries.
+
+    All lines are parsed and validated before returning so that a bad line
+    or a failing iteration leaves the caller's registry untouched.
+
+    Parameters
+    ----------
+    fin : file-like
+        An iterable of lines (text or bytes) opened by the caller.
+    source : str or file-like
+        The original ``fname`` argument passed to
+        :meth:`Pooch.load_registry`, used only in error messages.
+
+    Returns
+    -------
+    entries : dict
+        Mapping of file name to lowercased checksum string.
+    urls : dict
+        Mapping of file name to custom download URL for lines that provide a
+        third element.
+
+    Raises
+    ------
+    OSError
+        If a line has an invalid number of elements. The message matches the
+        historical ``Pooch.load_registry`` error. Any exception raised while
+        iterating or decoding *fin* propagates unchanged.
+    """
+    entries = {}
+    urls = {}
+    for linenum, line in enumerate(fin):
+        if isinstance(line, bytes):
+            line = line.decode("utf-8")
+
+        line = line.strip()
+        # skip line comments
+        if line.startswith("#"):
+            continue
+
+        elements = shlex.split(line)
+        if not len(elements) in [0, 2, 3]:
+            raise OSError(
+                f"Invalid entry in Pooch registry file '{source}': "
+                f"expected 2 or 3 elements in line {linenum + 1} but got "
+                f"{len(elements)}. Offending entry: '{line}'"
+            )
+        if elements:
+            file_name = elements[0]
+            file_checksum = elements[1]
+            entries[file_name] = file_checksum.lower()
+            if len(elements) == 3:
+                urls[file_name] = elements[2]
+    return entries, urls
