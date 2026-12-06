@@ -560,6 +560,19 @@ class Pooch:
         """
         self._assert_file_in_registry(fname)
 
+        if (
+            processor is not None
+            and getattr(processor, "verified_members", None) is not None
+            and callable(getattr(processor, "fetch_verified", None))
+        ):
+            # Verified-member extraction manages its own content-verified
+            # cache and reuse logic. It must run before the standard archive
+            # download block so that a complete verified set can be returned
+            # even when the original archive has already been removed.
+            return processor.fetch_verified(
+                self, fname, downloader=downloader, progressbar=progressbar
+            )
+
         url = self.get_url(fname)
         full_path = self.abspath / fname
         known_hash = self.registry[fname]

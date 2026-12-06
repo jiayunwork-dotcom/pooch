@@ -3,6 +3,20 @@
 Changelog
 =========
 
+Version 1.9.0 (development)
+---------------------------
+
+New features:
+
+* Add the ``verified_members`` parameter to :class:`pooch.Unzip` and
+  :class:`pooch.Untar`. It accepts a manifest of exact archive member paths
+  mapped to expected SHA-256 digests and makes repeated fetches re-verify the
+  extracted files on disk, returning stable absolute paths sorted by member
+  name. Verified sets are cached per file name, archive format, archive digest
+  and manifest, are safe to reuse after the original archive is deleted, and
+  are built atomically with cross-process locking so concurrent fetches from
+  multiple processes return the same paths.
+
 Version 1.8.2
 -------------
 
